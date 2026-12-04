@@ -9,7 +9,7 @@ kotest = "6.1.4"
 kotlin = "2.5.0"
 log4j = "2.26.1"
 mockk = "1.13.13"
-proguardCore = "9.4.1-wcpe.2-kotlin250"
+proguardCore = "9.4.1-wcpe.3"
 kotlin-compile-testing = "0.8.0"
 
 [libraries]
