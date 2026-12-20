@@ -731,10 +731,17 @@ public class Obfuscator implements Pass
         // Update all references to these new names. Kotlin metadata fixing can add
         // JvmName annotations to referenced methods in other classes, so classes with
         // metadata remain serial; metadata-free classes are still class-local.
-        acceptClasses(appView.programClassPool, () ->
-            new KotlinMetadataClassFilter(false, new ClassReferenceFixer(false)));
-        appView.programClassPool.classesAccept(
-            new KotlinMetadataClassFilter(true, new ClassReferenceFixer(false)));
+        if (parallelClassVisits)
+        {
+            acceptClasses(appView.programClassPool, () ->
+                new KotlinMetadataClassFilter(false, new ClassReferenceFixer(false)));
+            appView.programClassPool.classesAccept(
+                new KotlinMetadataClassFilter(true, new ClassReferenceFixer(false)));
+        }
+        else
+        {
+            appView.programClassPool.classesAccept(new ClassReferenceFixer(false));
+        }
         acceptClasses(appView.libraryClassPool, () -> new ClassReferenceFixer(false));
         acceptClasses(appView.programClassPool, () -> new MemberReferenceFixer(configuration.android));
 
