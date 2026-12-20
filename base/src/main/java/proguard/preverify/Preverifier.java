@@ -62,12 +62,16 @@ public class Preverifier implements Pass
         // Classes for JME must be preverified.
         // Classes for JSE 6 may optionally be preverified.
         // Classes for JSE 7 or higher must be preverified.
-        appView.programClassPool.classesAccept(
-            new ClassVersionFilter(configuration.microEdition ?
-                                   VersionConstants.CLASS_VERSION_1_0 :
-                                   VersionConstants.CLASS_VERSION_1_6,
-            new AllMethodVisitor(
-            new AllAttributeVisitor(
-            new CodePreverifier(configuration.microEdition)))));
+        // 预验证以类为独立单元：StackMapTable 的常量池编辑只作用于当前类。
+        // 复用 ParallelAllClassVisitor 的既有线程模型，让每个工作线程持有
+        // 独立的 CodePreverifier，避免共享 PartialEvaluator 等内部状态。
+        appView.programClassPool.accept(
+            new ParallelAllClassVisitor(() ->
+                new ClassVersionFilter(configuration.microEdition ?
+                                       VersionConstants.CLASS_VERSION_1_0 :
+                                       VersionConstants.CLASS_VERSION_1_6,
+                new AllMethodVisitor(
+                new AllAttributeVisitor(
+                new CodePreverifier(configuration.microEdition))))));
     }
 }
