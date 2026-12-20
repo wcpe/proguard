@@ -25,6 +25,9 @@ import org.apache.logging.log4j.Logger;
 import proguard.AppView;
 import proguard.Configuration;
 import proguard.classfile.AccessConstants;
+import proguard.classfile.ClassPool;
+import proguard.classfile.Clazz;
+import proguard.classfile.ProgramClass;
 import proguard.classfile.VersionConstants;
 import proguard.classfile.attribute.Attribute;
 import proguard.classfile.attribute.visitor.AllAttributeVisitor;
@@ -77,6 +80,7 @@ import proguard.classfile.visitor.MemberCounter;
 import proguard.classfile.visitor.MemberProcessingFlagFilter;
 import proguard.classfile.visitor.MethodFilter;
 import proguard.classfile.visitor.MultiClassVisitor;
+import proguard.classfile.visitor.ParallelAllClassVisitor;
 import proguard.classfile.visitor.ProgramClassFilter;
 import proguard.classfile.visitor.ProgramMemberFilter;
 import proguard.classfile.visitor.ReferencedClassVisitor;
@@ -109,6 +113,7 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * This pass can perform obfuscation of class pools according to a given
@@ -120,10 +125,29 @@ public class Obfuscator implements Pass
 {
     private static final Logger logger = LogManager.getLogger(Obfuscator.class);
     private final Configuration configuration;
+    private final boolean parallelClassVisits;
 
     public Obfuscator(Configuration configuration)
     {
+        this(configuration, true);
+    }
+
+    Obfuscator(Configuration configuration, boolean parallelClassVisits)
+    {
         this.configuration = configuration;
+        this.parallelClassVisits = parallelClassVisits;
+    }
+
+    private void acceptClasses(ClassPool classPool, Supplier<ClassVisitor> classVisitorFactory)
+    {
+        if (parallelClassVisits)
+        {
+            classPool.accept(new ParallelAllClassVisitor(classVisitorFactory::get));
+        }
+        else
+        {
+            classPool.classesAccept(classVisitorFactory.get());
+        }
     }
 
 
@@ -157,8 +181,10 @@ public class Obfuscator implements Pass
         // Create a visitor for marking the seeds.
         NameMarker nameMarker = new NameMarker();
 
+        // 可并行的阶段必须只写当前类自身的常量池或属性；成员名标记会沿 MethodLinker
+        // 写共享链尾，真正分配新名的阶段也携带全局顺序状态，这两类都保持串行。
         // All library classes and library class members keep their names.
-        appView.libraryClassPool.classesAccept(nameMarker);
+        acceptClasses(appView.libraryClassPool, NameMarker::new);
         appView.libraryClassPool.classesAccept(new AllMemberVisitor(nameMarker));
 
         // Mark classes that have the DONT_OBFUSCATE flag set.
@@ -215,13 +241,12 @@ public class Obfuscator implements Pass
         AttributeVisitor attributeUsageMarker =
             new NonEmptyAttributeFilter(
             new AttributeUsageMarker());
-
         AttributeVisitor optionalAttributeUsageMarker =
             configuration.keepAttributes == null ? null :
                 new AttributeNameFilter(configuration.keepAttributes,
                                         attributeUsageMarker);
 
-        appView.programClassPool.classesAccept(
+        acceptClasses(appView.programClassPool, () ->
             new AllAttributeVisitor(true,
             new RequiredAttributeFilter(attributeUsageMarker,
                                         optionalAttributeUsageMarker)));
@@ -229,15 +254,15 @@ public class Obfuscator implements Pass
         // Keep parameter names and types if specified.
         if (configuration.keepParameterNames)
         {
-            appView.programClassPool.classesAccept(
-                // Only visits methods that have a name set in their processing info.
-                // At this step, all methods that have to be kept have been marked
-                // by the NameMarker with their original name, so this will visit
-                // only methods that will not be obfuscated.
-                new AllMethodVisitor(
-                new NewMemberNameFilter(
-                new AllAttributeVisitor(true,
-                new ParameterNameMarker(attributeUsageMarker)))));
+            acceptClasses(appView.programClassPool, () ->
+            // Only visits methods that have a name set in their processing info.
+            // At this step, all methods that have to be kept have been marked
+            // by the NameMarker with their original name, so this will visit
+            // only methods that will not be obfuscated.
+            new AllMethodVisitor(
+            new NewMemberNameFilter(
+            new AllAttributeVisitor(true,
+            new ParameterNameMarker(attributeUsageMarker)))));
 
             if (configuration.keepKotlinMetadata)
             {
@@ -290,7 +315,7 @@ public class Obfuscator implements Pass
         // Remove the attributes that can be discarded. Note that the attributes
         // may only be discarded after the seeds have been marked, since the
         // configuration may rely on annotations.
-        appView.programClassPool.classesAccept(new AttributeShrinker());
+        acceptClasses(appView.programClassPool, AttributeShrinker::new);
 
         if (configuration.keepKotlinMetadata)
         {
@@ -595,10 +620,9 @@ public class Obfuscator implements Pass
         }
 
         // Obfuscate the Intrinsics.check* method calls.
-        appView.programClassPool.classesAccept(
+        acceptClasses(appView.programClassPool, () ->
             new InstructionSequenceObfuscator(
-                new KotlinIntrinsicsReplacementSequences(appView.programClassPool, appView.libraryClassPool))
-        );
+                new KotlinIntrinsicsReplacementSequences(appView.programClassPool, appView.libraryClassPool)));
 
         if (configuration.keepKotlinMetadata)
         {
@@ -704,10 +728,15 @@ public class Obfuscator implements Pass
                 new KotlinPropertyRenamer())));
         }
 
-        // Update all references to these new names.
-        appView.programClassPool.classesAccept(new ClassReferenceFixer(false));
-        appView.libraryClassPool.classesAccept(new ClassReferenceFixer(false));
-        appView.programClassPool.classesAccept(new MemberReferenceFixer(configuration.android));
+        // Update all references to these new names. Kotlin metadata fixing can add
+        // JvmName annotations to referenced methods in other classes, so classes with
+        // metadata remain serial; metadata-free classes are still class-local.
+        acceptClasses(appView.programClassPool, () ->
+            new KotlinMetadataClassFilter(false, new ClassReferenceFixer(false)));
+        appView.programClassPool.classesAccept(
+            new KotlinMetadataClassFilter(true, new ClassReferenceFixer(false)));
+        acceptClasses(appView.libraryClassPool, () -> new ClassReferenceFixer(false));
+        acceptClasses(appView.programClassPool, () -> new MemberReferenceFixer(configuration.android));
 
         if (configuration.keepKotlinMetadata)
         {
@@ -752,11 +781,35 @@ public class Obfuscator implements Pass
         }
 
         // Remove unused constants.
-        appView.programClassPool.classesAccept(
-            new ConstantPoolShrinker());
+        acceptClasses(appView.programClassPool, ConstantPoolShrinker::new);
 
         logger.info("  Number of obfuscated classes:                  {}", obfuscatedClassCounter.getCount());
         logger.info("  Number of obfuscated fields:                   {}", obfuscatedFieldCounter.getCount());
         logger.info("  Number of obfuscated methods:                  {}", obfuscatedMethodCounter.getCount());
+    }
+
+
+    private static class KotlinMetadataClassFilter implements ClassVisitor
+    {
+        private final boolean      expectKotlinMetadata;
+        private final ClassVisitor delegate;
+
+
+        private KotlinMetadataClassFilter(boolean expectKotlinMetadata, ClassVisitor delegate)
+        {
+            this.expectKotlinMetadata = expectKotlinMetadata;
+            this.delegate             = delegate;
+        }
+
+
+        @Override
+        public void visitAnyClass(Clazz clazz)
+        {
+            if (clazz instanceof ProgramClass &&
+                (((ProgramClass) clazz).kotlinMetadata != null) == expectKotlinMetadata)
+            {
+                clazz.accept(delegate);
+            }
+        }
     }
 }
