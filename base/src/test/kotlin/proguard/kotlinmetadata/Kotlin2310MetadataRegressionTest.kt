@@ -109,7 +109,7 @@ private object Kotlin2310MetadataRegressionTestSupport {
     }
 
     // 当前构建使用的 Kotlin 版本对应的元数据版本（随 Kotlin 升级同步更新）
-    private val KOTLIN_METADATA_VERSION = listOf(2, 4, 0)
+    private val KOTLIN_METADATA_VERSION = listOf(2, 5, 0)
     private const val FIXTURE_PACKAGE = "proguard/kotlinmetadata"
     private const val FILE_FACADE_CLASS_NAME = "$FIXTURE_PACKAGE/Kotlin2310MetadataRegressionTestKt"
     private const val CONTRACT_CLASS_NAME = "$FIXTURE_PACKAGE/Metadata2310Contract"
